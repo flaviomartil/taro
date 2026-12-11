@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0](https://github.com/joshrotenberg/taro/compare/v0.1.0...v0.2.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** run files by default, -c to compile, REPL with no arguments ([#115](https://github.com/joshrotenberg/taro/issues/115))
+
+### Features
+
+* **cli:** -i and -o, and parse-args for scripts ([#117](https://github.com/joshrotenberg/taro/issues/117)) ([88a24b9](https://github.com/joshrotenberg/taro/commit/88a24b9289ad82ebc5404a34a026c639e83f3d22))
+* **cli:** [@taro](https://github.com/taro) libraries and taro test ([#113](https://github.com/joshrotenberg/taro/issues/113)) ([66e0344](https://github.com/joshrotenberg/taro/commit/66e0344070dd04fbfc6836851172a2b9dabf527f))
+* **cli:** Lune's libraries without a require, and sh in @taro/script ([#116](https://github.com/joshrotenberg/taro/issues/116)) ([7744566](https://github.com/joshrotenberg/taro/commit/774456606f84b2dd7ae086646f12b1b9351f7af0))
+* **cli:** run files by default, -c to compile, REPL with no arguments ([#115](https://github.com/joshrotenberg/taro/issues/115)) ([5b660f9](https://github.com/joshrotenberg/taro/commit/5b660f94e42ff8577ad2ea7db702dea9f12c2fd8))
+* **cli:** scripting basics: shebang, taro -e, check with Lune types ([#99](https://github.com/joshrotenberg/taro/issues/99)) ([5bf758b](https://github.com/joshrotenberg/taro/commit/5bf758b0590ec127b5662428e2dd3be9ba85187d))
+* **cli:** several paths for fmt and check ([#119](https://github.com/joshrotenberg/taro/issues/119)) ([908dd5c](https://github.com/joshrotenberg/taro/commit/908dd5cdeaecbbd3a13f30cf70712982528db39b))
+* **cli:** task runner (tasks.taro, taro task, taro tasks) ([#118](https://github.com/joshrotenberg/taro/issues/118)) ([72684df](https://github.com/joshrotenberg/taro/commit/72684df9d3046f5f2ef60e5380e7b6e2440ab51e))
+* **lib:** core library, required as @taro/core ([#114](https://github.com/joshrotenberg/taro/issues/114)) ([561dae6](https://github.com/joshrotenberg/taro/commit/561dae6d4ff01ada78831c1d7cb8cb2c74e1bb0c))
+
 ## 0.1.0 (2026-12-09)
 
 
