@@ -1,6 +1,6 @@
 # Taro and Fennel
 
-Taro borrows [Fennel](https://fennel-lang.org)'s syntax and most of its core forms, and targets typed [Luau](https://luau.org) instead of [Lua](https://www.lua.org). This page compares Taro with [Fennel 1.6](https://fennel-lang.org/reference), form by form.
+Taro borrows [Fennel](https://fennel-lang.org)'s syntax and most of its core forms, and targets typed [Luau](https://luau.org) instead of [Lua](https://www.lua.org). This page compares Taro with [Fennel 1.6](https://fennel-lang.org/reference), form by form. [Coming from Fennel, Clojure or Luau](reference.md#coming-from-fennel-clojure-or-luau) lists the Fennel habits that compile to something else in Taro.
 
 | Status | Meaning |
 | --- | --- |
@@ -118,8 +118,9 @@ Taro borrows [Fennel](https://fennel-lang.org)'s syntax and most of its core for
 | `icollect`, `collect`, `fcollect` | Same | `&into` and `&until` supported. Compiled to loops over temporaries |
 | `accumulate`, `faccumulate` | Same | Several accumulators as `(a b)`. Elsewhere than tail position or a multiple binding, the form gives the first |
 | `(values a b)` | Same | |
+| `(f (g))`, `[(g)]`: a call as the last argument or last item keeps every value | Same | `(pick-values 1 (g))` passes one |
 | `(: obj :method args)` | Same | Also a computed method name, `(: obj name)` |
-| `(set unknown.x 1)` | Different | Writes a field of a global; strict `luau-analyze` reports the unknown global. Fennel rejects it when it checks globals, as `fennel file.fnl` does, and `fennel --compile` accepts it |
+| `(set unknown.x 1)` | Same | A name that is not bound and not a known global is a compile error, as when Fennel checks globals. `_G.name` reaches any global, and the `globals` compiler option adds names |
 | `(:: value Type)` casts | Taro only | |
 
 ## Threading and other macros
@@ -153,6 +154,7 @@ Taro borrows [Fennel](https://fennel-lang.org)'s syntax and most of its core for
 
 Taro only. See [Types and native code](reference.md#types-and-native-code).
 
+<!-- doctest: (local x 1) -->
 | Taro | Luau |
 | --- | --- |
 | `(type-alias Point {:x number :y number})` | `type Point = {x: number, y: number}` |

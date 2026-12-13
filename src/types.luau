@@ -190,6 +190,11 @@ local function emit(node: Node, path: string, results: boolean?): string
 			end
 			return "{" .. visit(items[1]) .. "}"
 		elseif at.kind == "map" then
+			for _, item in items do
+				if item.kind == "symbol" and item.value == "?" then
+					return fail(item, "? must follow a type name directly, as in string?; write an optional array, record or type form as (| T nil)")
+				end
+			end
 			-- One type in braces is Luau's array spelling, as in {number}; in Taro it is [number].
 			if #items == 1 and not (items[1].kind == "symbol" and items[1].value == ":") then
 				local only = items[1]

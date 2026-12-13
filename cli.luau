@@ -31,7 +31,9 @@ Usage:
                                                 Run the tests in *_test.taro files under paths
   taro tasks                                    List the tasks of tasks.taro, found in the current
                                                 directory or a parent
-  taro task [--native] <name> [args...]         Run a task after its dependencies, each once
+  taro task [--native] [--quiet] <name> [args...]
+                                                Run a task after its dependencies, each once,
+                                                naming each task and sh! command on stderr
   taro --version                                Print the version
 
 A command name wins over a file of the same name: `taro ./test` runs a file named test.
@@ -74,6 +76,8 @@ local testPaths: {string} = {}
 -- The files and directories that fmt and check take.
 local paths: {string} = {}
 local testMatch: string? = nil
+-- taro task --quiet: no task: and $ lines on standard error.
+local quiet = false
 -- -i gives the program the lines of standard input as `lines`; -o prints its result line by line.
 local readLines = false
 local writeLines = false
@@ -91,6 +95,8 @@ while i <= #args do
 		process.exit(0)
 	elseif arg == "--native" and command ~= "fmt" then
 		native = true
+	elseif arg == "--quiet" and command == "task" and not quiet then
+		quiet = true
 	elseif arg == "--check" and command == "fmt" then
 		checkOnly = true
 	elseif arg == "-" and (command == "fmt" or command == "default") and not given then
@@ -136,6 +142,8 @@ end
 if (command ~= "repl" and command ~= "test" and command ~= "tasks" and not given) or (command == "build" and not output) then
 	exitWith(usage, 2)
 end
+-- The names that -i gives the program, which it uses without binding them.
+local inputNames: {string}? = if readLines then { "lines" } else nil
 
 -- Resolves "." and ".." segments, keeping leading ".." of a relative path.
 local function normalize(path: string): string
@@ -307,6 +315,7 @@ local function compile(path: string): (string, any)
 		readModule = readModule,
 		requires = if tasks then taskRequires else luneLibraries,
 		macros = if tasks then { "@taro/task" } else nil,
+		globals = inputNames,
 	})
 end
 
@@ -343,6 +352,7 @@ local loaded: {[string]: any} = {}
 local loading: {[string]: boolean} = {}
 local maps: {[string]: any} = {}
 local loadFile: (string, boolean?) -> (...any) -> ...any
+
 local function requireFrom(from: string): (string) -> any
 	return function(required: string): any
 		local path: string?
@@ -369,6 +379,31 @@ local function requireFrom(from: string): (string) -> any
 		return loaded[path]
 	end
 end
+-- The pcall and xpcall that loaded code sees: a string error they catch names the .taro line,
+-- as an uncaught error does, in place of the line of the generated Luau.
+local function located(message: any): any
+	return if type(message) == "string" then locateError(message, maps) else message
+end
+local function locatingPcall(f: (...any) -> ...any, ...: any): ...any
+	local results = table.pack(pcall(f, ...))
+	if not results[1] then
+		results[2] = located(results[2])
+	end
+	return table.unpack(results, 1, results.n)
+end
+local function locatingXpcall(f: (...any) -> ...any, handler: (any) -> ...any, ...: any): ...any
+	return xpcall(f, function(message: any): ...any
+		return handler(located(message))
+	end, ...)
+end
+-- The globals of loaded code, starting from `environment`.
+local function runtimeGlobals(environment: {[string]: any}, from: string): {[string]: any}
+	environment.require = requireFrom(from)
+	environment.pcall = locatingPcall
+	environment.xpcall = locatingXpcall
+	return environment
+end
+
 -- The globals that -i gives the program: `lines`, the lines of standard input.
 local function inputGlobals(): {[string]: any}
 	local lines: {string} = {}
@@ -394,8 +429,7 @@ loadFile = function(path: string, script: boolean?): (...any) -> ...any
 	else
 		code = fs.readFile(path)
 	end
-	local environment: {[string]: any} = if script then inputGlobals() else {}
-	environment.require = requireFrom(path)
+	local environment = runtimeGlobals(if script then inputGlobals() else {}, path)
 	return luau.load(code, { debugName = path, environment = environment })
 end
 
@@ -506,12 +540,15 @@ if command == "eval" or command == "stdin" then
 	local name = if command == "eval" then "-e" else "stdin"
 	local source = if command == "stdin" or given == "-" then stdio.readToEnd() else given :: string
 	local code, map = attempt(function()
-		return taro.compileWithMap(source, name, { native = native, readModule = readModule, requires = luneLibraries })
+		return taro.compileWithMap(source, name, {
+			native = native,
+			readModule = readModule,
+			requires = luneLibraries,
+			globals = inputNames,
+		})
 	end)
 	maps[name] = map
-	local environment = inputGlobals()
-	environment.require = requireFrom(name)
-	local chunk = luau.load(code, { debugName = name, environment = environment })
+	local chunk = luau.load(code, { debugName = name, environment = runtimeGlobals(inputGlobals(), name) })
 	local results = table.pack(pcall(chunk, table.unpack(programArgs)))
 	if not results[1] then
 		exitWith(locateError(tostring(results[2]), maps), 1)
@@ -614,9 +651,25 @@ if command == "task" or command == "tasks" then
 		end
 		process.exit(0)
 	end
-	local ran, failure = pcall(library.run, given, table.unpack(programArgs))
-	if not ran then
-		exitWith(locateError(tostring(failure), maps), 1)
+	local planned, order = pcall(library.plan, given)
+	if not planned then
+		exitWith(locateError(tostring(order), maps), 1)
+	end
+	requireFrom("tasks")("@taro/script")["set-echo"](not quiet)
+	-- Each task is named on standard error before it runs, and in its error if it fails.
+	for index, entry in order do
+		if not quiet then
+			stdio.ewrite("task: " .. entry.name .. "\n")
+		end
+		local ran, failure
+		if index == #order then
+			ran, failure = pcall(entry.run, table.unpack(programArgs))
+		else
+			ran, failure = pcall(entry.run)
+		end
+		if not ran then
+			exitWith(("task %s: %s"):format(entry.name, locateError(tostring(failure), maps)), 1)
+		end
 	end
 	process.exit(0)
 end
@@ -857,23 +910,43 @@ end
 local analyzed = process.exec("luau-analyze", analyzerArgs, { cwd = mirror })
 cleanup()
 
--- luau-analyze --formatter=gnu prints "file:line.column-line.column: Kind: message".
+-- luau-analyze --formatter=gnu prints "file:line.column-line.column: Kind: message", and a
+-- long message continues on the lines after it. It names a target as it was given, and a
+-- module that a target requires by its absolute path in the mirror. When the two are both
+-- analyzed, a diagnostic comes once for each, so each is reported once.
 local report = analyzed.stdout .. analyzed.stderr
+local blocks: {{string}} = {}
 for _, line in report:split("\n") do
+	line = line:gsub("\r$", "")
 	local file, row, column, message = line:match("^(.-):(%d+)%.(%d+)%-%d+%.%d+: (.*)$")
-	local source = if file then sources[(file:gsub("^%./", ""))] else nil
-	if source and row and column and message and not source.map then
-		line = ("%s:%s:%s: %s"):format(source.path, row, column, message)
-	elseif source and row and column and message then
-		local sourceLine, sourceColumn = taro.locate(source.map, tonumber(row) :: number, tonumber(column) :: number)
-		if sourceLine then
-			line = ("%s:%d:%d: %s"):format(source.path, sourceLine, sourceColumn, message)
-		else
-			line = ("%s: %s"):format(source.path, message)
+	if file then
+		local name = file:gsub("\\", "/"):gsub("^%./", "")
+		local _, last = name:find(".*/%.taro%-check/")
+		local source = sources[if last then name:sub(last + 1) else name]
+		if source and not source.map then
+			line = ("%s:%s:%s: %s"):format(source.path, row, column, message)
+		elseif source then
+			local sourceLine, sourceColumn = taro.locate(source.map, tonumber(row) :: number, tonumber(column) :: number)
+			if sourceLine then
+				line = ("%s:%d:%d: %s"):format(source.path, sourceLine, sourceColumn, message)
+			else
+				line = ("%s: %s"):format(source.path, message)
+			end
 		end
+		table.insert(blocks, { line })
+	elseif line ~= "" then
+		if #blocks == 0 then
+			table.insert(blocks, {})
+		end
+		table.insert(blocks[#blocks], line)
 	end
-	if line ~= "" then
-		stdio.ewrite(line .. "\n")
+end
+local reported: {[string]: boolean} = {}
+for _, block in blocks do
+	local text = table.concat(block, "\n")
+	if not reported[text] then
+		reported[text] = true
+		stdio.ewrite(text .. "\n")
 	end
 end
 process.exit(analyzed.code)

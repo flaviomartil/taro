@@ -139,6 +139,22 @@ class CodegenTests(unittest.TestCase):
         run("luau-analyze", target)
         self.assertEqual(run("luau", "--codegen", target).stdout.split(), ["3", "2", "true", "3"])
 
+    def test_spread_values(self):
+        target = self.compile("""
+            (fn sum [...: number] -> number
+              (accumulate [s 0 _ x (ipairs [...])] (+ s x)))
+            (fn bounds [xs: [number]] -> (values number number)
+              (values (math.min (table.unpack xs)) (math.max (table.unpack xs))))
+            (local xs [3 9 4])
+            (local both: [number] [0 (bounds xs)])
+            (local one: number (math.abs (pick-values 1 (bounds xs))))
+            (print (sum (table.unpack xs)) (# both) one (string.format "%d-%d" (bounds xs)))
+        """)
+        code = target.read_text()
+        self.assertIn("sum(table.unpack(xs))", code)
+        run("luau-analyze", target)
+        self.assertEqual(run("luau", target).stdout.split(), ["16", "3", "3", "3-9"])
+
     def test_case(self):
         target = self.compile("""
             (type-alias Shape (| {:kind "circle" :r number} {:kind "rect" :w number :h number}))
@@ -171,12 +187,48 @@ class CodegenTests(unittest.TestCase):
         """)
         code = target.read_text()
         # Clauses share the table test, so strict Luau refines the union once (#30).
-        self.assertIn('if type(shape) == "table" then\n\t\tif shape.kind == "circle" and shape.r ~= nil then', code)
+        self.assertIn('if type(shape) == "table" then\n\t\tif shape.kind == "circle" then\n\t\t\tif shape.r ~= nil then', code)
         self.assertEqual(code.count('type(shape) == "table"'), 1)
         run("luau-analyze", target)
         self.assertEqual(run("luau", "--codegen", target).stdout.split(),
                          ["3", "6", "ok", "1", "err", "3", "5", "0",
                           "letter", "small", "other", "4", "0"])
+
+    def test_case_on_recursive_union(self):
+        # A tag test and a presence test in one condition made later clauses fail (#120).
+        target = self.compile("""
+            (type-alias Expr (| {:kind :num :value number}
+                                {:kind :var :name string}
+                                {:kind :neg :arg Expr}
+                                {:kind :bin :op string :lhs Expr :rhs Expr}
+                                {:kind :call :name string :args [Expr]}
+                                {:kind :assign :name string :value Expr}))
+            (fn show [e: Expr] -> string
+              (case e
+                {:kind :num : value} (tostring value)
+                {:kind :var : name} name
+                {:kind :neg : arg} (.. "(- " (show arg) ")")
+                {:kind :bin : op : lhs : rhs} (.. "(" op " " (show lhs) " " (show rhs) ")")
+                {:kind :call : name : args} (.. "(" name " " (tostring (# args)) ")")
+                {:kind :assign : name : value} (.. "(set " name " " (show value) ")")))
+            (fn names [e: Expr out: [string]] -> [string]
+              (case e
+                {:kind :var : name} (table.insert out name)
+                {:kind :neg : arg} (names arg out)
+                {:kind :bin : lhs : rhs} (do (names lhs out) (names rhs out))
+                {:kind :assign : name : value} (do (table.insert out name) (names value out))
+                {:kind :call} (table.insert out "call"))
+              out)
+            (local e: Expr {:kind :assign :name :x
+                            :value {:kind :bin :op :+ :lhs {:kind :var :name :y}
+                                    :rhs {:kind :neg :arg {:kind :num :value 2}}}})
+            (print (show e) (table.concat (names e []) ","))
+            (print (case (:: {:kind :num} any) {:kind :num : value} value {:kind :num} :bare _ :none))
+        """)
+        code = target.read_text()
+        self.assertNotIn('e.kind == "assign" and', code)
+        run("luau-analyze", target)
+        self.assertEqual(run("luau", target).stdout.splitlines(), ["(set x (+ y (- 2)))\tx,y", "bare"])
 
     def test_case_in_typed_function(self):
         # Where the declared result type rules out nil, a case that matches nothing raises
@@ -372,6 +424,97 @@ class CodegenTests(unittest.TestCase):
         result = run("lune", "run", "cli.luau", "check", "--native", source, check=False)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
 
+    def test_check_workarounds(self):
+        # The rows of "Writing code that passes `check`" in docs/reference.md: each program fails
+        # `check` with the diagnostic, and its fix passes. When a Luau upgrade makes a program pass,
+        # remove its row there and here.
+        core = "(local c (require :@taro/core))\n(export-type Item {:n number})\n(local xs: [Item] [{:n 1} {:n 2}])\n"
+        token = '(export-type Token (| {:kind "num" :value number} {:kind "op" :op string}))\n(local toks: [Token] [])\n'
+        node = ('(export-type Node (| {:kind "num" :value number} {:kind "bin" :op string :left Node :right Node}))\n'
+                '(fn parse [op: string] -> Node\n  (var lhs: Node {:kind :num :value 1})\n')
+        stack = ('(export-type Stack<T> {:items [T]})\n(local Stack {})\n'
+                 '(fn Stack.new<T> [] -> (of Stack T) {:items []})\n')
+        optional = "(type-alias T {:a number :b (| string nil)})\n"
+        rows = [
+            ('(fn f [x: string] (case x :a "one" _ nil))\n(f :a)\n',
+             "Expected this to be 'string', but got 'nil'",
+             '(fn f [x: string] -> string? (case x :a "one" _ nil))\n(f :a)\n'),
+            ('(fn f [x: string] (when (= x :a) (print x) "one"))\n(f :a)\n',
+             "Expected this to be 'string', but got 'nil'",
+             '(fn f [x: string] -> string? (when (= x :a) (print x) "one"))\n(f :a)\n'),
+            (token + "(table.insert toks {:kind :num :value 1})\ntoks\n",
+             "Expected the indexer result to be exactly `{ kind: string, value: number }`",
+             token + "(local t: Token {:kind :num :value 1})\n(table.insert toks t)\n"
+             "(fn push [t: Token] (table.insert toks t))\n(push {:kind :op :op :+})\ntoks\n"),
+            (core + "(print (c.map #(* 2 $.n) xs))\n",
+             "Consider annotating the return",
+             core + "(print (c.map (fn [x: Item] (* 2 x.n)) xs))\n"),
+            ("(local c (require :@taro/core))\n(print (c.map #(* 2 $) [1 2]))\n",
+             "Consider placing the following annotations on the arguments",
+             "(local c (require :@taro/core))\n(print (c.map (fn [x: number] (* 2 x)) [1 2]))\n"),
+            (core + "(print (c.reduce #(+ $1 $2.n) 0 xs))\n",
+             "Operator '+' could not be applied",
+             core + "(print (c.reduce (fn [sum: number x: Item] (+ sum x.n)) 0 xs))\n"),
+            (core + "(print (c.sort-by #(- $.n) xs))\n",
+             "Operator '-' could not be applied to operand of type unknown",
+             core + "(print (c.sort-by (fn [x: Item] (- x.n)) xs))\n"),
+            ("(local empty? #(= 0 (# $)))\n(print (empty? []))\n",
+             "Operator '#' could not be applied to operand of type unknown",
+             "(local empty?: (-> [[any]] boolean) #(= 0 (# $)))\n(print (empty? []))\n"),
+            ("(local m {})\n(set m.a 1)\n(each [k v (pairs m)] (print k (+ v 1)))\n",
+             "Operator '+' could not be applied to operands of types unknown and number",
+             "(local m: {[string] number} {})\n(set m.a 1)\n(each [k v (pairs m)] (print k (+ v 1)))\n"),
+            ("(local m (doto {} (tset :a 1)))\n(each [k v (pairs m)] (print k (+ v 1)))\n",
+             "Operator '+' could not be applied to operands of types unknown and number",
+             "(local m: {[string] number} {})\n(tset m :a 1)\n(each [k v (pairs m)] (print k (+ v 1)))\n"),
+            ("(each [k v {:a 1}] (print k v))\n",
+             "Cannot iterate over a table without indexer",
+             "(each [k v (pairs {:a 1})] (print k v))\n"),
+            (node + "  (when (~= op :=)\n    (set lhs {:kind :bin : op :left lhs :right lhs}))\n  lhs)\nparse\n",
+             'op: string & ~"="',
+             node + "  (when (~= op :=)\n    (local next: Node {:kind :bin : op :left lhs :right lhs})\n"
+             "    (set lhs next))\n  lhs)\nparse\n"),
+            ('(fn f [s: {[string] any}] -> any\n  (if (= (type s.e) "table") (. s.e 1) nil))\n(print (f {:e [1]}))\n',
+             "Cannot add indexer to table 'table'",
+             '(fn f [s: {[string] any}] -> any\n  (local e s.e)\n  (if (= (type e) "table") (. e 1) nil))\n'
+             '(fn g [s: {[string] any}] -> any\n  (if (= (type s.e) "table") (. (:: s.e [any]) 1) nil))\n'
+             '(print (f {:e [1]}) (g {:e [1]}))\n'),
+            ('(local c (require :@taro/core))\n(fn f [s: {[string] any}] -> [string]\n'
+             '  (if (= (type s.e) "table") (c.map tostring s.e) []))\n(print (# (f {:e [1]})))\n',
+             "Expected this to be '{unknown}', but got 'table'",
+             '(local c (require :@taro/core))\n(fn f [s: {[string] any}] -> [string]\n'
+             '  (local e s.e)\n  (if (= (type e) "table") (c.map tostring e) []))\n(print (# (f {:e [1]})))\n'),
+            (optional + "(local t {:a 1})\n(local xs: [T] [t])\n(print (# xs))\n",
+             "Expected this to be 'T', but got 't'",
+             optional + "(local t: T {:a 1})\n(local u {:a 1 :b (:: nil (| string nil))})\n"
+             "(local xs: [T] [t u {:a 1}])\n(print (# xs))\n"),
+            (stack + "(local s: (of Stack number) (Stack.new))\n(table.insert s.items 1)\ns\n",
+             "'Stack<unknown>'",
+             stack + "(local s (:: (Stack.new) (of Stack number)))\n(table.insert s.items 1)\ns\n"),
+        ]
+        source = self.directory / "main.taro"
+        for program, diagnostic, fix in rows:
+            with self.subTest(program=program):
+                source.write_text(program, newline="\n")
+                result = run("lune", "run", "cli.luau", "check", source, check=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                source.write_text(fix, newline="\n")
+                result = run("lune", "run", "cli.luau", "check", source, check=False)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_check_maps_required_modules(self):
+        # luau-analyze names a required module by its absolute path in the mirror (#121).
+        project = self.directory / "req"
+        project.mkdir()
+        (project / "lib.taro").write_text("(fn f [x: number] -> string x)\n{: f}\n")
+        (project / "main.taro").write_text("(local lib (require :./lib))\n(print (lib.f 1))\n")
+        expected = ["lib.taro:1:29: TypeError: Expected this to be 'string', but got 'number'"]
+        for paths in (["main.taro"], ["."], ["main.taro", "lib.taro"]):
+            result = run("lune", "run", ROOT / "cli.luau", "check", *paths, check=False, cwd=project)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.splitlines(), expected, paths)
+
     def test_multi_file_build_and_check(self):
         project = self.directory / "project"
         (project / "shapes").mkdir(parents=True)
@@ -498,10 +641,45 @@ class CodegenTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, "before\n"))
         self.assertEqual(result.stderr, f"{main.as_posix()}:3:1: boom\n")
 
+        # A name that is not bound is a compile error, so the program does not start (#126).
+        main.write_text("(print :before)\n(defn add [a b] (+ a b))\n(print (add 1 2))\n")
+        result = run("lune", "run", "cli.luau", "run", main, check=False)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr,
+                         f"{main.as_posix()}:2:2: unknown name defn; define a function with (fn name [params] ...)\n")
+
         main.write_text("(local lib (require :./missing))\n")
         result = run("lune", "run", "cli.luau", "run", main, check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot find module ./missing", result.stderr)
+
+    def test_caught_errors(self):
+        # pcall and xpcall see errors at .taro lines, in the program and in modules it requires.
+        (self.directory / "lib.taro").write_text(
+            '; a comment\n'
+            '(fn boom [x] (.. "a" x))\n'
+            '{: boom}\n')
+        main = self.directory / "main.taro"
+        main.write_text(
+            '(local lib (require :./lib))\n'
+            '\n'
+            '(fn local-boom [] (error "local"))\n'
+            '(print (pcall lib.boom nil))\n'
+            '(print (pcall local-boom))\n'
+            '(print (xpcall local-boom (fn [m] (.. "handled " m))))\n'
+            '(print (pcall error "plain" 0))\n'
+            '(local (ok e) (pcall error {:code 7}))\n'
+            '(print ok e.code)\n')
+        lib, path = (self.directory / "lib.taro").as_posix(), main.as_posix()
+        self.assertEqual(run("lune", "run", "cli.luau", main).stdout.splitlines(), [
+            f"false {lib}:2:14: attempt to concatenate string with nil",
+            f"false {path}:3:19: local",
+            f"false handled {path}:3:19: local",
+            "false plain",
+            "false 7",
+        ])
+        result = run("lune", "run", "cli.luau", "-e", '(pcall (fn [] (error "x")))')
+        self.assertEqual(result.stdout, 'false\t"-e:1:15: x"\n')
 
     def test_default_command(self):
         def taro(*args, **kwargs):
@@ -802,14 +980,23 @@ class CodegenTests(unittest.TestCase):
             with self.subTest(cwd=cwd):
                 self.assertEqual(taro("tasks", cwd=cwd).stdout,
                                  "clean  Remove build output\nbuild  Build, passing on arguments\ntools\nloop\nfail\n")
-                self.assertEqual(taro("task", "build", "-x", "y", cwd=cwd).stdout, "clean\nbuild -x y\n")
+                result = taro("task", "build", "-x", "y", cwd=cwd)
+                self.assertEqual((result.stdout, result.stderr),
+                                 ("clean\nbuild -x y\n", "task: clean\ntask: build\n"))
         result = taro("task", "tools", cwd=nested)
         self.assertEqual(result.stdout.replace("\r\n", "\n").splitlines()[0::2], ["lune", "true"])
-        self.assertEqual(taro("task", "tools", "--quiet").returncode, 0)
+        # sh! shows its command; sh does not.
+        self.assertEqual(result.stderr, "task: tools\n$ lune --version\n")
+        # --quiet before the task name is taro's; after it, the task's.
+        result = taro("task", "--quiet", "tools", "--quiet")
+        self.assertEqual((result.returncode, result.stdout.replace("\r\n", "\n").splitlines()[1:],
+                          result.stderr), (0, ["true"], ""))
         for args, code, error in [
             (("task", "nope"), 1, "no task named nope\n"),
             (("task", "loop"), 1, "task cycle: loop -> loop\n"),
-            (("task", "fail"), 1, "tasks.taro:15:13: broke\n"),
+            (("task", "fail"), 1, "task: fail\ntask fail: tasks.taro:15:13: broke\n"),
+            (("task", "--quiet", "fail"), 1, "task fail: tasks.taro:15:13: broke\n"),
+            (("task", "--quiet"), 2, None),
             (("task",), 2, None),
             (("tasks", "x"), 2, None),
         ]:
